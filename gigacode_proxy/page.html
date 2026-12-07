@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GigaCode Proxy</title>
+<style>
+:root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; --muted: GrayText; }
+main { max-width: 40rem; margin: 6vh auto; padding: 0 1rem; }
+h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+form, label { display: grid; gap: .35rem; }
+form { gap: .9rem; margin: 1rem 0; }
+input, button { font: inherit; padding: .55rem .7rem; border: 1px solid var(--muted); border-radius: .45rem; }
+button { cursor: pointer; }
+button.primary { background: #2f6fed; color: #fff; border-color: #2f6fed; }
+.row { display: flex; gap: .5rem; flex-wrap: wrap; }
+.card { border: 1px solid var(--muted); border-radius: .6rem; padding: .8rem 1rem; margin: 1rem 0; }
+.state { font-weight: 600; }
+.ok { color: #1a8f3c; } .wait { color: #c27a00; } .bad { color: #c62828; }
+code { overflow-wrap: anywhere; }
+small, .muted { color: var(--muted); }
+details { margin-top: .3rem; }
+</style>
+<main>
+  <h1>GigaCode Proxy</h1>
+  <p class="muted">Прослойка к модели GigaCode для любых OpenAI-клиентов. Нужен только вход доменной учёткой.</p>
+
+  <div class="card">
+    <div>Состояние: <span id="state" class="state">…</span></div>
+    <div id="details" class="muted"></div>
+    <div id="loginBox" hidden>
+      <p>Откройте ссылку и войдите. Прокси заметит вход сам.</p>
+      <p><a id="loginUrl" target="_blank" rel="noopener noreferrer">Войти в GigaCode</a></p>
+    </div>
+    <div id="error" class="bad"></div>
+  </div>
+
+  <form id="form">
+    <label>Контур <input name="base" placeholder="gigacode.sberbank.ru" required></label>
+    <label>Логин <input name="login" placeholder="user@sigma.sbrf.ru" autocomplete="username" required></label>
+    <details>
+      <summary>Дополнительно</summary>
+      <label>Корневой сертификат (путь к .pem) <input name="ca_file" placeholder="/etc/ssl/certs/corp-ca.pem"></label>
+      <label><span><input type="checkbox" name="insecure"> Не проверять сертификат сервера</span></label>
+    </details>
+    <div class="row">
+      <button class="primary">Войти</button>
+      <button type="button" id="refresh">Обновить токен</button>
+      <button type="button" id="logout">Выйти</button>
+    </div>
+  </form>
+
+  <div class="card">
+    <div>Адрес для клиента: <code id="endpoint"></code></div>
+    <div>Ключ: <code id="key">любой</code></div>
+    <pre class="muted" id="example"></pre>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const form = $("form");
+const LABELS = {ready: ["готов", "ok"], needs_login: ["ждёт входа", "wait"], not_configured: ["не настроен", "wait"],
+                error: ["ошибка", "bad"], idle: ["обновляет токен", "wait"]};
+let filled = false;
+
+async function call(path, body) {
+  const opts = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"},
+                                          body: JSON.stringify(body)};
+  const r = await fetch(path, opts);
+  const data = await r.json();
+  if (!r.ok) throw Object.assign(new Error(data.error ? data.error.message : r.statusText), {data});
+  return data;
+}
+
+function show(st) {
+  const [label, cls] = LABELS[st.state] || [st.state, "wait"];
+  $("state").textContent = label; $("state").className = "state " + cls;
+  const parts = [];
+  if (st.login) parts.push(st.login);
+  if (st.base) parts.push(st.base);
+  if (st.secondsLeft != null && st.secondsLeft > 0) parts.push("токен ещё " + Math.round(st.secondsLeft / 60) + " мин");
+  if (st.models && st.models.length) parts.push("модели: " + st.models.join(", "));
+  $("details").textContent = parts.join(" · ");
+  $("loginBox").hidden = !st.loginUrl;
+  if (st.loginUrl) $("loginUrl").href = st.loginUrl;
+  $("error").textContent = st.state === "ready" || st.loginUrl ? "" : (st.lastError || "");
+  $("endpoint").textContent = st.endpoint || (location.origin + "/v1");
+  $("key").textContent = st.apiKeyRequired ? "ключ, заданный при запуске прокси" : "любой";
+  $("example").textContent = "export OPENAI_BASE_URL=" + (st.endpoint || location.origin + "/v1") +
+    "\nexport OPENAI_API_KEY=" + (st.apiKeyRequired ? "<ключ прокси>" : "local") +
+    (st.models && st.models.length ? "\nexport OPENAI_MODEL=" + st.models[0] : "");
+  if (!filled) {
+    form.elements.base.value = st.base ? st.base.replace(/^https:\/\//, "") : "";
+    form.elements.login.value = st.login || "";
+    form.elements.insecure.checked = !!st.insecure;
+    filled = true;
+  }
+}
+
+async function poll() {
+  try { show(await call("/auth/status")); } catch (e) { $("error").textContent = e.message; }
+}
+
+async function act(path, body) {
+  $("error").textContent = "";
+  try { const st = await call(path, body); show(Object.assign({}, st)); await poll(); }
+  catch (e) { $("error").textContent = e.message; }
+}
+
+form.addEventListener("submit", ev => {
+  ev.preventDefault();
+  const f = form.elements;
+  const body = {base: f.base.value, login: f.login.value, insecure: f.insecure.checked};
+  if (f.ca_file.value.trim()) body.ca_file = f.ca_file.value.trim();
+  act("/auth/login", body);
+});
+$("refresh").addEventListener("click", () => act("/auth/refresh", {}));
+$("logout").addEventListener("click", () => { if (confirm("Забыть вход? Потом понадобится войти заново.")) act("/auth/logout", {}); });
+poll();
+setInterval(poll, 4000);
+</script>
+</html>
